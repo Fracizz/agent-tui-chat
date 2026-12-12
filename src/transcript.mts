@@ -1,0 +1,511 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { constants, type Stats } from 'node:fs'
+import { lstat, open, realpath, type FileHandle } from 'node:fs/promises'
+import path from 'node:path'
+import { isTerminalModelId, isTerminalModelLabel, withoutTerminalImageMarkers,
+  type TerminalTranscriptEntry, type TerminalTranscriptPage } from './protocol.mts'
+import { promptDigest, TERMINAL_TEXT_LIMIT } from './terminalPromptDigest.mts'
+import { parseLocalCommand } from './localCommand.mts'
+import { readSubagents } from './terminalSubagentFiles.mts'
+
+export const isClaudeSessionId = (id: string): boolean =>
+  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)
+
+/** 由工具参数生成统一 diff 文本；只有 old/new 字符串，无法给出真实行号。 */
+export function unifiedDiff(path: string, before: string, after: string): string {
+  const oldLines = before ? before.split('\n') : []
+  const newLines = after ? after.split('\n') : []
+  return [
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
+    ...oldLines.map((line) => `-${line}`),
+    ...newLines.map((line) => `+${line}`),
+  ].join('\n')
+}
+
+const PASTED = /<pasted_content id="([^"]*)">\r?\n?([\s\S]*?)\r?\n?<\/pasted_content id="\1">/g
+
+/** 终端里粘贴的大段内容会套上 pasted_content 标签，展示时只留内容。 */
+export function unwrapPasted(text: string): string {
+  return text.replace(PASTED, (_match, _id, body: string) => body)
+}
+
+const cursorKey = randomBytes(32)
+const CHUNK_BYTES = 64 * 1024
+const PAGE_SCAN_BYTES = 4 * 1024 * 1024
+const MAX_LINE_BYTES = 32 * 1024 * 1024
+const PAGE_BYTES = 512 * 1024
+// 图片单独限额，给手机响应中的正文和子任务留出空间。超大的单条消息仍可按数量显示。
+const PAGE_IMAGE_BYTES = 4 * 1024 * 1024
+const PAGE_ENTRIES = 100
+const ANCHOR_BYTES = 4096
+const DIFF_CHARS = 32_768
+
+type Direction = 'before' | 'after'
+type TranscriptLine = { start: number; end: number; text: string }
+type Position = { offset: number; index?: number }
+type Cursor = Position & { atEnd: boolean; fileSize: number }
+type JsonRecord = Record<string, unknown>
+type Tool = Extract<TerminalTranscriptEntry, { kind: 'tool' }>
+type ToolResult = Extract<TerminalTranscriptEntry, { kind: 'toolResult' }>
+
+const unavailable = (): TerminalTranscriptPage => ({ entries: [], unavailable: true })
+const record = (value: unknown): JsonRecord | undefined =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : undefined
+const string = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined
+const identifier = (value: unknown): string | undefined => {
+  const text = string(value)
+  return text && text.length <= 256 ? text : undefined
+}
+const clip = (text: string, limit = TERMINAL_TEXT_LIMIT): string =>
+  text.length > limit ? `${text.slice(0, limit - 1)}…` : text
+
+/** 只接受解析器找到的官方布局，再核对目录、真实路径与即将打开的文件。 */
+async function transcriptStat(config: string, file: string, sessionId: string): Promise<Stats | undefined> {
+  const projects = path.join(config, 'projects')
+  const project = path.dirname(file)
+  if (path.dirname(project) !== projects || path.basename(file) !== `${sessionId}.jsonl`) return
+  const [configInfo, projectsInfo, projectInfo, fileInfo, configReal, fileReal] = await Promise.all([
+    lstat(config), lstat(projects), lstat(project), lstat(file), realpath(config), realpath(file),
+  ])
+  if (!configInfo.isDirectory() || !projectsInfo.isDirectory() || !projectInfo.isDirectory() ||
+      !fileInfo.isFile() || fileInfo.nlink !== 1 ||
+      path.relative(configReal, fileReal) !== path.relative(config, file)) return
+  return fileInfo
+}
+
+function fileIdentity(file: string, stats: Stats): string {
+  return JSON.stringify([file, stats.dev, stats.ino, stats.birthtimeMs])
+}
+
+async function readBytes(file: FileHandle, position: number, length: number): Promise<Buffer> {
+  const buffer = Buffer.allocUnsafe(length)
+  let filled = 0
+  while (filled < length) {
+    const { bytesRead } = await file.read(buffer, filled, length - filled, position + filled)
+    if (!bytesRead) throw new Error('Transcript changed while reading')
+    filled += bytesRead
+  }
+  return buffer
+}
+
+async function cursorAnchor(file: FileHandle, offset: number, size: number): Promise<string> {
+  const span = Math.min(offset, ANCHOR_BYTES)
+  const hash = createHash('sha256').update(await readBytes(file, offset - span, span))
+  if (offset > ANCHOR_BYTES) hash.update(await readBytes(file, 0, ANCHOR_BYTES))
+  if (size > offset) {
+    const tail = Math.min(size - offset, ANCHOR_BYTES)
+    hash.update(await readBytes(file, size - tail, tail))
+  }
+  return hash.digest('base64url')
+}
+
+function cursorSignature(identity: string, direction: Direction, payload: string): Buffer {
+  return createHmac('sha256', cursorKey).update(JSON.stringify([identity, direction, payload])).digest()
+}
+
+async function writeCursor(
+  file: FileHandle, identity: string, direction: Direction, position: Position, stats: Stats, atEnd = false,
+): Promise<string> {
+  // 游标绑定文件、方向和边界内容，客户端只能回传完整的服务端游标。
+  const { offset, index } = position
+  const cursor = [offset, await cursorAnchor(file, offset, stats.size), stats.size, stats.mtimeMs, index ?? null, atEnd]
+  const payload = Buffer.from(JSON.stringify(cursor)).toString('base64url')
+  return `${payload}.${cursorSignature(identity, direction, payload).toString('base64url')}`
+}
+
+async function readCursor(
+  file: FileHandle, identity: string, direction: Direction, token: unknown, stats: Stats,
+): Promise<Cursor | undefined> {
+  if (typeof token !== 'string' || !/^[\w-]{1,256}\.[\w-]{43}$/.test(token)) return
+  const [payload = '', signature = ''] = token.split('.')
+  const actual = Buffer.from(signature)
+  const expected = Buffer.from(cursorSignature(identity, direction, payload).toString('base64url'))
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return
+  const [offset, anchor, size, mtime, index, atEnd] = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as
+    [number, string, number, number, number | null, boolean]
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > stats.size) return
+  if (stats.size < size || (stats.size === size && stats.mtimeMs !== mtime)) return
+  if (anchor === await cursorAnchor(file, offset, size)) return { offset, index: index ?? undefined, atEnd, fileSize: size }
+}
+
+/** 按字节在换行处分段，超长记录只找边界；末尾半行保留给下次。 */
+async function* transcriptLines(
+  file: FileHandle, offset: number, size: number, backwards: boolean,
+): AsyncGenerator<TranscriptLine> {
+  const parts: Buffer[] = []
+  let length = 0
+  let boundary: number | undefined = backwards ? undefined : offset
+  const append = (part: Buffer): void => {
+    length += part.length
+    if (part.length && length <= MAX_LINE_BYTES) parts.push(part)
+  }
+  const finish = (start: number, end: number): TranscriptLine => {
+    const text = length <= MAX_LINE_BYTES ? Buffer.concat(backwards ? parts.reverse() : parts, length).toString('utf8') : ''
+    parts.length = 0
+    length = 0
+    return { start, end, text }
+  }
+
+  if (backwards) {
+    for (let end = offset; end > 0;) {
+      const start = Math.max(0, end - CHUNK_BYTES)
+      const chunk = await readBytes(file, start, end - start)
+      let limit = chunk.length
+      while (limit > 0) {
+        const newline = chunk.lastIndexOf(10, limit - 1)
+        if (boundary !== undefined) {
+          append(chunk.subarray(newline + 1, limit))
+          if (newline >= 0) yield finish(start + newline + 1, boundary)
+        }
+        if (newline >= 0) boundary = start + newline + 1
+        limit = newline
+      }
+      end = start
+    }
+    if (boundary !== undefined) yield finish(0, boundary)
+    return
+  }
+
+  let start = offset
+  for (let position = offset; position < size;) {
+    const chunk = await readBytes(file, position, Math.min(CHUNK_BYTES, size - position))
+    for (let index = 0; index < chunk.length;) {
+      const newline = chunk.indexOf(10, index)
+      append(chunk.subarray(index, newline === -1 ? chunk.length : newline))
+      if (newline === -1) break
+      const end = position + newline + 1
+      yield finish(start, end)
+      start = end
+      index = newline + 1
+    }
+    position += chunk.length
+  }
+}
+
+const INJECTED_TAGS = /<(system-reminder|local-command-(?:caveat|stdout|stderr)|command-(?:name|message|args)|task-notification|user-prompt-submit-hook|available-deferred-tools|ide_opened_file|ide_selection)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi
+const INTERRUPTED = /^\[Request interrupted by user(?: for tool use)?\]$/
+const BASH_INPUT = /^\s*<bash-input>([\s\S]*)<\/bash-input>\s*$/
+
+function visibleText(text: string): string {
+  return text.replace(INJECTED_TAGS, '')
+}
+
+function blocks(value: unknown): unknown[] {
+  if (typeof value === 'string') return [{ type: 'text', text: value }]
+  return Array.isArray(value) ? value : []
+}
+
+function blockText(value: unknown): string {
+  return clip(blocks(value).slice(0, 32).flatMap((block) => {
+    const item = record(block)
+    const text = item?.type === 'text' ? string(item.text) : undefined
+    if (!text) return []
+    const shell = BASH_INPUT.exec(text)?.[1]
+    const visible = shell === undefined ? visibleText(text) : `!${shell}`
+    return visible.trim() ? [clip(visible)] : []
+  }).join('\n'))
+}
+
+function previewDiff(filePath: string, before: unknown, after: unknown): string | undefined {
+  if (typeof before !== 'string' || typeof after !== 'string' ||
+      before.length + after.length > DIFF_CHARS / 2) return
+  const diff = unifiedDiff(filePath, before, after)
+  if (diff.length <= DIFF_CHARS) return diff
+}
+
+function toolEntry(id: string, block: JsonRecord, row: JsonRecord): Tool | undefined {
+  const toolId = identifier(block.id)
+  const name = identifier(block.name)
+  if (!toolId || !name) return
+  const tool: Tool = { kind: 'tool', id, toolId, name }
+  const input = record(block.input)
+  if (name === 'Bash' || name === 'PowerShell') {
+    tool.command = clip(string(input?.command) ?? name)
+    if (typeof row.cwd === 'string') tool.cwd = clip(row.cwd, 4096)
+  }
+  if (name === 'Edit' || name === 'Write' || name === 'MultiEdit' || name === 'NotebookEdit') {
+    const file = string(input?.file_path) ?? string(input?.notebook_path)
+    if (file && file.length <= 4096) {
+      const diff = name === 'Write' ? previewDiff(file, '', input?.content) : previewDiff(file, input?.old_string, input?.new_string)
+      tool.change = { path: file, kind: name === 'Write' ? 'add' : 'update', ...(diff ? { diff } : {}) }
+    }
+  }
+  return tool
+}
+
+function structuredDiff(hunks: unknown, filePath: string): string | undefined {
+  if (!Array.isArray(hunks) || !hunks.length || hunks.length > 40) return
+  const diff = [`--- a/${filePath}`, `+++ b/${filePath}`]
+  let length = diff.join('\n').length
+  for (const value of hunks) {
+    const hunk = record(value)
+    if (!hunk) return
+    const { oldStart, oldLines, newStart, newLines, lines } = hunk
+    if (![oldStart, oldLines, newStart, newLines].every((n) =>
+      typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) || !Array.isArray(lines)) return
+    const header = `@@ -${oldStart},${oldLines} +${newStart},${newLines} @@`
+    diff.push(header)
+    length += header.length + 1
+    for (const value of lines) {
+      if (typeof value !== 'string') return
+      const line = value.replace(/\r$/, '')
+      if (!/^[ +\-\\]/.test(line) || /[\r\n]/.test(line)) return
+      length += line.length + 1
+      if (length > DIFF_CHARS) return
+      diff.push(line)
+    }
+  }
+  if (length <= DIFF_CHARS) return diff.join('\n')
+}
+
+function toolResult(id: string, block: JsonRecord, details?: JsonRecord): ToolResult | undefined {
+  const toolId = identifier(block.tool_use_id)
+  if (!toolId) return
+  const output = [string(details?.stdout), string(details?.stderr)]
+    .flatMap((part) => {
+      const visible = part ? visibleText(part) : ''
+      return visible.trim() ? [clip(visible)] : []
+    }).join('\n')
+  const text = blockText(block.content)
+  const result: ToolResult = { kind: 'toolResult', id, toolId, text: clip(output || text) }
+  if (details?.status === 'async_launched') result.background = true
+  const exitCode = details?.exitCode ?? /^Exit code (-?\d+)\b/.exec(text)?.[1]
+  if ((typeof exitCode === 'number' || (typeof exitCode === 'string' && /^-?\d+$/.test(exitCode))) &&
+      Number.isSafeInteger(Number(exitCode))) {
+    result.exitCode = Number(exitCode)
+  }
+  if (block.is_error === true || (result.exitCode !== undefined && result.exitCode !== 0)) result.failed = true
+  if (details?.interrupted === true || /^\[Tool call interrupted\]$/.test(text.trim())) result.interrupted = true
+  const file = string(details?.filePath)
+  if (file && file.length <= 4096) {
+    const kind = details?.type
+    const diff = structuredDiff(details?.structuredPatch, file)
+    if (diff || kind === 'create' || kind === 'update') {
+      result.change = { path: file, kind: kind === 'create' ? 'add' : 'update', ...(diff ? { diff, authoritativeDiff: true } : {}) }
+    }
+  }
+  return result
+}
+
+type TranscriptPage = TerminalTranscriptPage & {
+  reportedModel?: { id: string; at: number }
+  reportedFastMode?: { enabled: boolean; at: number }
+  reportedEffort?: { level: string; at: number }
+}
+
+/** 只接收会话内的位图，不按记录提供的路径或 URL 读取。整组可用才返回，避免文件名错位。 */
+function embeddedImages(blocks: JsonRecord[]): string[] | undefined {
+  if (!blocks.length || blocks.length > 20) return
+  const images: string[] = []
+  let remaining = PAGE_IMAGE_BYTES
+  for (const block of blocks) {
+    const source = record(block.source)
+    const mime = string(source?.media_type)?.toLowerCase()
+    const data = string(source?.data)
+    if (source?.type !== 'base64' || !mime || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime) ||
+        !data || data.length > remaining || data.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(data)) return
+    const url = 'data:' + mime + ';base64,' + data
+    remaining -= url.length
+    if (remaining < 0) return
+    images.push(url)
+  }
+  return images
+}
+
+function lineEntries(line: TranscriptLine, sessionId: string, page: TranscriptPage, backwards: boolean, includeImages: boolean): TerminalTranscriptEntry[] {
+  if (!line.text) return []
+  let row: JsonRecord | undefined
+  try { row = record(JSON.parse(line.text)) } catch { return [] }
+  if (!row || row.isSidechain === true ||
+      (row.sessionId !== undefined && string(row.sessionId)?.toLowerCase() !== sessionId.toLowerCase())) return []
+  const id = identifier(row.uuid) ?? `offset:${line.start}`
+  if (row.type === 'system' && row.subtype === 'compact_boundary') return [{ id, kind: 'compaction' }]
+  const message = record(row.message)
+  const content = blocks(message?.content).map(record).filter((block): block is JsonRecord => block !== undefined)
+  // 只读主会话的设置回报，逆向读快照时先遇到的才是最新值。命令请求本身不代表切换成功。
+  if (row.isMeta !== true && row.isSynthetic !== true) {
+    let model = row.type === 'assistant' ? string(message?.model) : undefined
+    const output = row.type === 'user' && content.length === 1 && content[0]?.type === 'text'
+      ? string(content[0].text) : undefined
+    if (output?.startsWith('<local-command-stdout>') && output.length <= 1024) {
+      const command = parseLocalCommand(output)
+      if (command?.kind === 'output') {
+        // 2.1.341 在本地命令回执中用反引号包裹真实 ID，可能附带保存范围。
+        const first = command.text.split('\n', 1)[0]!.trim()
+        const speed = /^Fast mode (ON|OFF)\b/u.exec(first)?.[1]
+        if (speed && (!backwards || !page.reportedFastMode)) {
+          page.reportedFastMode = { enabled: speed === 'ON', at: Date.parse(string(row.timestamp) ?? '') || 0 }
+        }
+        const level = /^Set effort level to (low|medium|high|xhigh|max) \(this session only\)(?:$|:)/u.exec(first)?.[1]
+        if (level && (!backwards || !page.reportedEffort)) {
+          page.reportedEffort = { level, at: Date.parse(string(row.timestamp) ?? '') || 0 }
+        }
+        if (level) return [{ id, kind: 'effortSwitch', effort: level }]
+        model = /^Set model to (`?)([^`]+?)\1(?: and saved as your default for new sessions)?$/u.exec(first)?.[2]
+      }
+    }
+    if (model && isTerminalModelLabel(model)) {
+      if (!backwards || !page.reportedModel) page.reportedModel = { id: model, at: Date.parse(string(row.timestamp) ?? '') || 0 }
+      // 每条本地命令回执按原位置显示。普通回复携带的模型只更新状态，不生成切换提示。
+      if (row.type === 'user') return [{ id, kind: 'modelSwitch', model }]
+    }
+  }
+  if (row.type === 'user') {
+    const entries: TerminalTranscriptEntry[] = []
+    const resultBlocks = content.filter((block) => block.type === 'tool_result')
+    for (const [index, block] of resultBlocks.entries()) {
+      const result = toolResult(`${id}:result:${index}`, block, resultBlocks.length === 1 ? record(row.toolUseResult) : undefined)
+      if (result) entries.push(result)
+    }
+    const interruptedMessage = identifier(row.interruptedMessageId)
+    const interrupted = interruptedMessage || content.some((block) =>
+      block.type === 'text' && INTERRUPTED.test(string(block.text)?.trim() ?? ''))
+    if (interrupted) entries.push({ id: interruptedMessage ? `interrupt:${interruptedMessage}` : id, kind: 'interruption' })
+    if (interrupted || row.isMeta === true || row.isSynthetic === true || row.isCompactSummary === true ||
+        record(row.origin)?.kind === 'task-notification') return entries
+    // 先解开 CLI 的粘贴标签再裁剪，否则闭标签可能丢失，无法核对长输入。
+    const userText = content.flatMap((block) => {
+      if (block.type !== 'text' || typeof block.text !== 'string') return []
+      const shell = BASH_INPUT.exec(block.text)?.[1]
+      const body = shell === undefined ? unwrapPasted(visibleText(block.text)) : `!${shell}`
+      return body.trim() ? [body] : []
+    }).join('\n')
+    const imageBlocks = content.filter((block) => block.type === 'image')
+    const imageCount = imageBlocks.length
+    const images = includeImages ? embeddedImages(imageBlocks) : undefined
+    const sentAt = Date.parse(string(row.timestamp) ?? '')
+    if (userText.trim() || imageCount) {
+      const bodyDigest = userText.length > TERMINAL_TEXT_LIMIT
+        ? promptDigest(withoutTerminalImageMarkers(userText, imageCount)) : undefined
+      entries.push({ id, kind: 'user', text: clip(userText), ...(bodyDigest ? { bodyDigest } : {}), ...(imageCount ? { imageCount } : {}),
+        ...(images ? { images } : {}), ...(Number.isFinite(sentAt) ? { sentAt } : {}) })
+    }
+    return entries
+  }
+  if (row.type !== 'assistant' || row.isMeta === true || row.isSynthetic === true || message?.model === '<synthetic>') return []
+  const messageId = identifier(message?.id)
+  const model = string(message?.model)
+  const completedAtMs = Date.parse(string(row.timestamp) ?? '')
+  return content.flatMap((block, index): TerminalTranscriptEntry[] => {
+    const blockId = `${id}:block:${index}`
+    if (block.type === 'tool_use') {
+      const tool = toolEntry(blockId, block, row)
+      return tool ? [tool] : []
+    }
+    const text = block.type === 'thinking' ? string(block.thinking) : block.type === 'text' ? string(block.text) : undefined
+    const visible = text ? clip(visibleText(text)) : ''
+    if (!visible.trim()) return []
+    return [{ id: blockId, kind: block.type === 'thinking' ? 'thinking' : 'assistant', text: visible,
+      ...(block.type === 'text' && model && isTerminalModelId(model) ? { model } : {}),
+      ...(block.type === 'text' && Number.isFinite(completedAtMs) ? { completedAtMs } : {}),
+      ...(messageId ? { messageId } : {}) }]
+  })
+}
+
+async function readPage(
+  file: FileHandle, identity: string, sessionId: string, stats: Stats, includeImages: boolean, direction?: Direction, cursor?: Cursor,
+): Promise<TranscriptPage> {
+  const page: TranscriptPage = { entries: [] }
+  const backwards = direction !== 'after'
+  const rows: TerminalTranscriptEntry[][] = []
+  let count = 0
+  let bytes = 0
+  let imageBytes = 0
+  const start = cursor?.offset ?? stats.size
+  let oldest: Position = { offset: start }
+  let newest: Position = { offset: backwards ? 0 : start }
+  let atEnd = true
+  let index = cursor?.index
+  for await (const line of transcriptLines(file, start, stats.size, backwards)) {
+    const entries = lineEntries(line, sessionId, page, backwards, includeImages)
+    const row: TerminalTranscriptEntry[] = []
+    // 一行可能包含多个内容块。到达分页上限时保留行内位置。
+    const first = backwards ? 0 : index ?? 0
+    const last = backwards ? index ?? entries.length : entries.length
+    let next = backwards ? last : first
+    index = undefined
+    while (backwards ? next > first : next < last) {
+      const entry = entries[backwards ? next - 1 : next]!
+      const images = entry.kind === 'user' ? entry.images : undefined
+      const payload = images?.reduce((sum, url) => sum + url.length, 0) ?? 0
+      const size = Buffer.byteLength(JSON.stringify(images ? { ...entry, images: undefined } : entry)) + 1
+      if (count === PAGE_ENTRIES || bytes + size > PAGE_BYTES || imageBytes + payload > PAGE_IMAGE_BYTES) break
+      imageBytes += payload
+      row.push(entry)
+      count++
+      bytes += size
+      next += backwards ? -1 : 1
+    }
+    if (row.length) rows.push(backwards ? row.reverse() : row)
+    if (backwards) {
+      oldest = next === first ? { offset: line.start } : { offset: line.end, index: next }
+      if (line.end > newest.offset) newest = { offset: line.end }
+    } else {
+      newest = next === last ? { offset: line.end } : { offset: line.start, ...(next > 0 ? { index: next } : {}) }
+    }
+    if (next !== (backwards ? first : last) || count === PAGE_ENTRIES ||
+        (backwards ? start - oldest.offset : newest.offset - start) >= PAGE_SCAN_BYTES) {
+      atEnd = backwards || newest.offset === stats.size
+      break
+    }
+  }
+  page.entries = (backwards ? rows.reverse() : rows).flat()
+  if (direction === 'before') {
+    delete page.reportedModel
+    delete page.reportedEffort
+    delete page.reportedFastMode
+  }
+  if (backwards && newest.offset > 0 && oldest.offset > 0) page.before = await writeCursor(file, identity, 'before', oldest, stats)
+  if (direction !== 'before') {
+    page.after = await writeCursor(file, identity, 'after', newest, stats, atEnd)
+    if (newest.offset !== stats.size) page.incompleteTail = true
+  }
+  return page
+}
+
+export async function readTerminalTranscript(
+  sessionId: string, projectDir: string, cursor?: { before?: string; after?: string; subagentCursor?: string; includeImages?: true },
+  onResolved?: (file: string, subagentsDir?: string) => void,
+): Promise<TranscriptPage> {
+  if (typeof sessionId !== 'string' || sessionId.length !== 36 || !isClaudeSessionId(sessionId)) return unavailable()
+  const project = path.resolve(projectDir)
+  const config = path.dirname(path.dirname(project))
+  const file = path.join(project, sessionId + '.jsonl')
+  try {
+    const expected = await transcriptStat(config, file, sessionId)
+    if (!expected) return unavailable()
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+    try {
+      const stats = await handle.stat()
+      const identity = fileIdentity(file, stats)
+      if (!stats.isFile() || identity !== fileIdentity(file, expected) || !Number.isSafeInteger(stats.size)) return unavailable()
+      const direction = cursor?.before !== undefined ? 'before' : cursor?.after !== undefined ? 'after' : undefined
+      const position = direction && !(cursor?.before !== undefined && cursor?.after !== undefined)
+        ? await readCursor(handle, identity, direction, cursor?.[direction], stats) : undefined
+      // 未写换行的尾行可能有图片。文件没变化时直接沿用游标，避免每次轮询都重读附件。
+      const page: TranscriptPage = direction === 'after' && position?.atEnd && position.fileSize === stats.size
+        ? { entries: [], after: cursor?.after, ...(position.offset < stats.size ? { incompleteTail: true as const } : {}) }
+        : await readPage(handle, identity, sessionId, stats, cursor?.includeImages === true, position ? direction : undefined, position)
+      const children = direction !== 'before'
+        ? await readSubagents(config, file, handle, stats, sessionId, visibleText)
+          .catch(() => ({ agents: [], directory: undefined }))
+        : undefined
+      const current = await transcriptStat(config, file, sessionId)
+      if (!current || fileIdentity(file, current) !== identity || current.size < stats.size ||
+          (current.size === stats.size && current.mtimeMs !== stats.mtimeMs)) return unavailable()
+      if (direction !== 'before') onResolved?.(file, children?.directory)
+      if (children) {
+        // 即使主记录没有新行，后台子任务也可能独立更新。版本绑定主文件身份，不接受客户端路径。
+        page.subagentCursor = createHmac('sha256', cursorKey).update(identity).update(JSON.stringify(children.agents)).digest('base64url')
+        if (page.subagentCursor !== cursor?.subagentCursor || !position) page.subagents = children.agents
+      }
+      return direction && !position ? { ...page, reset: true } : page
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return unavailable()
+  }
+}
