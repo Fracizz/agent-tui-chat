@@ -106,6 +106,8 @@ export type TerminalChatReadResult = TerminalTranscriptPage & {
   fastMode?: boolean
   /** 目标允许在原命令的输入版本和发送 ID 下继续选择或确认。 */
   commandPicker?: boolean
+  /** 目标允许在空闲会话中打开原生回退菜单，历史位置和恢复范围仍由用户在原终端选择。 */
+  rewindPicker?: boolean
   writable: boolean
   revision: string
   /** 已由 UserPromptSubmit 确认的最近一次聊天发送。 */
@@ -147,7 +149,8 @@ export function isTerminalModelLabel(value: string): boolean {
   return isTerminalModelId(value) || /^(?:Claude )?(?:Opus|Sonnet|Haiku|Fable) \d+(?:\.\d+)?$/u.test(value)
 }
 
-export function isTerminalChatCommand(text: string, modelIds = true, effortPicker = true, fastModeCommand = false): boolean {
+export function isTerminalChatCommand(text: string, modelIds = true, effortPicker = true, fastModeCommand = false, rewindPicker = false): boolean {
+  if (text === '/rewind') return rewindPicker
   if (text === '/fast on' || text === '/fast off') return fastModeCommand
   if (text === '/effort') return effortPicker
   if (text.startsWith('/model ')) {

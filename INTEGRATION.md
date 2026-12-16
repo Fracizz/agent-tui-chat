@@ -77,6 +77,23 @@ async function sendCurrentDraft() {
 
 The late confirmation callback can run after `send` returns false. Never retry automatically. A successful slash command submission still needs a visible result. Call `chat.stop()` only on explicit user request. A user can enqueue a plain prompt with `chat.enqueue(text)` when `state.canQueue` is true. A hidden view, manual takeover or unresolved decision pauses the queue.
 
+## Open and abandon rewind
+
+When `state.rewindPicker` is true, `chat.send('/rewind')` opens the native menu. Show the original terminal so the user can choose a message and a restore scope. The library never chooses either.
+
+The CLI stays in that menu until it is closed, and the chat cannot send. If the user returns to the chat without finishing, for example by clicking outside the terminal, call `closeTerminalRewind`:
+
+```ts
+let cancelled = false // set to true if the terminal is shown again or disconnects
+const settled = await closeTerminalRewind(
+  () => terminalChatScreen(terminal.buffer.active, terminal.rows),
+  () => { host.takeOver('\x1b'); pty.write('\x1b') },
+  () => cancelled,
+)
+```
+
+It presses Escape once per level, only after recognizing a complete rewind menu. A second Escape at an empty prompt would reopen the menu. The screen reader should return `null` while the emulator is replaying or disconnected. A `false` result means the call was cancelled, so repeat it when the chat is visible again. Only close menus opened from the same view. A conversation the user has already restored stays restored.
+
 ## Files and boundaries
 
 - Set `projectDir` from a trusted project selection. The host reads only `<projectDir>/<sessionId>.jsonl` and the corresponding `<sessionId>/subagents` directory. The project path is the CLI's **transcript directory**, separate from the source project.

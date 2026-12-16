@@ -43,6 +43,7 @@ flowchart LR
 - **Delivery** correlates the submission hook with one new user row. The adapter checks text and image count, using a digest for clipped text. A failed check leaves the draft with the caller.
 - **Rendering** keeps live previews outside history. The transcript supplies saved messages, tool calls, results, file changes and interruptions. Read-only panels can show usage, context, compaction and pending questions.
 - **Updates** use coalesced file notifications and incremental reads with a polling fallback. Child transcripts have a separate cursor so a background task can finish after the main turn.
+- **Rewind** opens the native menu on request and can back out of it safely when the user returns to the chat without choosing.
 - **User control** keeps approvals and questions in the original terminal. Input stays disabled until the host receives a matching session hook.
 
 ## Embed it

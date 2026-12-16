@@ -19,7 +19,7 @@ function inputBytes({ action, text }: TerminalChatInputParams, fastModeCommand: 
   if (action === 'submit') return Buffer.from('\r')
   const body = text?.replace(/\r\n?/g, '\n')
   if (!body?.trim() || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(body) ||
-    (action === 'command' ? !isTerminalChatCommand(body, true, true, fastModeCommand) : action === 'image' ? !path.isAbsolute(body) || /[\t\n]/u.test(body) || !/\.(?:png|jpe?g|gif|webp|bmp|ico|svg|avif|heic)$/iu.test(body) : /^[!/]/u.test(body.trimStart()))) invalid()
+    (action === 'command' ? !isTerminalChatCommand(body, true, true, fastModeCommand, true) : action === 'image' ? !path.isAbsolute(body) || /[\t\n]/u.test(body) || !/\.(?:png|jpe?g|gif|webp|bmp|ico|svg|avif|heic)$/iu.test(body) : /^[!/]/u.test(body.trimStart()))) invalid()
   const bytes = Buffer.from('\x1b[200~' + body + '\x1b[201~')
   if (bytes.length > MAX_WRITE_BYTES) invalid()
   return bytes
@@ -39,7 +39,7 @@ export class ClaudeTerminalChat {
   ended = false
   private readonly decoder = new StringDecoder('utf8')
   private owner?: string
-  private command?: 'speed' | 'effort' | 'modelConfirm' | 'other'
+  private command?: 'speed' | 'effort' | 'modelConfirm' | 'rewind' | 'other'
   private picker?: CommandPicker
 
   readonly fastModeCommand: boolean
@@ -159,7 +159,8 @@ export class ClaudeTerminalChat {
       bytes = key.bytes
     } else {
       const speed = (p.action === 'command' && p.text?.startsWith('/fast ')) || this.command === 'speed'
-      if (speed && (status.source !== 'hook' || (status.state !== 'idle' && status.state !== 'done'))) invalid()
+      const rewind = (p.action === 'command' && p.text === '/rewind') || this.command === 'rewind'
+      if ((speed || rewind) && (status.source !== 'hook' || (status.state !== 'idle' && status.state !== 'done'))) invalid()
       bytes = inputBytes(p, this.fastModeCommand)
       // 切模型也可能关闭或恢复快速模式，不能沿用上一次回执。
       if (p.action === 'submit' && (speed || this.command === 'modelConfirm')) this.fastMode = { at: Date.now() }
@@ -172,7 +173,7 @@ export class ClaudeTerminalChat {
     // CLI 本地命令不产生 UserPromptSubmit，后续输入由空提示符和最新版本共同约束。
     if (p.action === 'submit' && !this.command) this.pending = p.sendId
     this.command = p.action !== 'command' ? undefined : p.text === '/effort' ? 'effort'
-      : p.text?.startsWith('/model ') ? 'modelConfirm' : p.text?.startsWith('/fast ') ? 'speed' : 'other'
+      : p.text?.startsWith('/model ') ? 'modelConfirm' : p.text?.startsWith('/fast ') ? 'speed' : p.text === '/rewind' ? 'rewind' : 'other'
     const revision = this.revision
     try {
       write(bytes)

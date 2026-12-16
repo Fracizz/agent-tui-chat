@@ -89,7 +89,7 @@ export function createTerminalHost(options: HostOptions) {
       return {
         ...page, writable, status: current, revision: input.revision, submitted: input.submitted,
         deliveryCheck: true, chatEvents: watching ? true : undefined, queueTurn: input.queueBinding(current),
-        modelIds: true, effortPicker: true, commandPicker: true, permissionCycle: true,
+        modelIds: true, effortPicker: true, commandPicker: true, rewindPicker: true, permissionCycle: true,
         model: input.currentModel(reportedModel), effort: input.currentEffort(reportedEffort),
         fastMode: input.currentFastMode(reportedFastMode), fastModeCommand: input.fastModeCommand,
       }

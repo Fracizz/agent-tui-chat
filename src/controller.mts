@@ -26,6 +26,8 @@ export type TerminalChatState = {
   fastModeCommand?: boolean
   fastMode?: boolean
   commandPicker?: boolean
+  /** The session is idle and `send('/rewind')` can open the native rewind menu. */
+  rewindPicker?: boolean
   commandNotice?: string
   picker?: TerminalCommandPicker
   effort?: string
@@ -332,7 +334,7 @@ export function createTerminalChat(
       const canQueue = !!page.queueTurn && working && ready && page.status?.source === 'hook'
       if (queuedTurn && (queuedTurn !== page.queueTurn || !ready || page.status?.source !== 'hook' ||
           (!working && page.status.state !== 'done'))) pauseQueue()
-      update({ picker: state.sending && picker?.kind === 'effort' ? undefined : picker, commandPicker,
+      update({ picker: state.sending && picker?.kind === 'effort' ? undefined : picker, commandPicker, rewindPicker: !!page.rewindPicker && idle,
         commandNotice: modelNotice?.text, effort, canQueue, items: entries, subagents, model: page.model,
         fastModeCommand: !!page.fastModeCommand && idle, fastMode: page.fastMode,
         modelIds: page.modelIds, effortPicker: page.effortPicker, permissionMode, canCyclePermission,
@@ -521,7 +523,7 @@ export function createTerminalChat(
     const effort = setting && 'effort' in setting ? setting.effort : undefined
     if (effort !== undefined && (!state.commandPicker || !state.effortPicker || !terminalEffortLevels.includes(effort))) return false
     if (speed && !state.fastModeCommand) return false
-    const command = !stop && !images.length && isTerminalChatCommand(text.trim(), !!state.modelIds, !!state.effortPicker, speed)
+    const command = !stop && !images.length && isTerminalChatCommand(text.trim(), !!state.modelIds, !!state.effortPicker, speed, !!state.rewindPicker)
     if (command) text = text.trim()
     if (!stop && !command && /^[!/]/u.test(text.trimStart())) {
       actionError = 'Enter this command in the terminal.'
@@ -546,7 +548,7 @@ export function createTerminalChat(
       const start = latest
       if (turn && (turn !== start.queueTurn || start.status?.source !== 'hook' || start.status.state !== 'done')) return false
       if (setting && (start.model !== previous.model || (speed ? !state.fastModeCommand : !state.commandPicker))) throw new Error()
-      if (command && !isTerminalChatCommand(text, !!start.modelIds, !!start.effortPicker, speed)) throw new Error()
+      if (command && !isTerminalChatCommand(text, !!start.modelIds, !!start.effortPicker, speed, !!start.rewindPicker && !!state.rewindPicker)) throw new Error()
       const sendId = crypto.getRandomValues(new Uint32Array(4)).join('-')
       let bodyDigest: string | undefined
       let revision = start.revision
